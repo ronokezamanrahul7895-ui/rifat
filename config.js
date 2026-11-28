@@ -12,7 +12,7 @@ window.APP_CONFIG = {
   messagingSenderId: "694207655193",
   appId: "1:694207655193:web:df0590c121f79e0e0f6988",
   measurementId: "G-LN3XPY6Q7T"
-};
+},
 
 
 
