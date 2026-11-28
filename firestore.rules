@@ -1,0 +1,123 @@
+rules_version = '2';
+// Coaching Center Management — Firestore security rules.
+// Staff roles : admin (everything) · accountant (students, fees, payment requests) · teacher (attendance for own batches)
+// Portal roles: guardian (own child's data + payment requests) · student (own data, read-only)
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn()   { return request.auth != null; }
+    function profilePath(){ return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function hasProfile() { return signedIn() && exists(profilePath()); }
+    function me()         { return get(profilePath()).data; }
+    function active()     { return hasProfile() && me().active == true; }
+    function isAdmin()      { return active() && me().role == 'admin'; }
+    function isAccountant() { return active() && me().role == 'accountant'; }
+    function isTeacher()    { return active() && me().role == 'teacher'; }
+    function isGuardian()   { return active() && me().role == 'guardian'; }
+    function isStudent()    { return active() && me().role == 'student'; }
+    function isStaff()      { return isAdmin() || isAccountant() || isTeacher(); }
+    function isFinance()    { return isAdmin() || isAccountant(); }
+    function isPortal()     { return isGuardian() || isStudent(); }
+    function myStudent()    { return me().studentId; }
+    function ownsBatch(batchId) {
+      return get(/databases/$(database)/documents/batches/$(batchId)).data.teacherId == request.auth.uid;
+    }
+
+    // ---- First-run bootstrap (setup.html) --------------------------------
+    // meta/setup is created exactly once, together with the first admin profile.
+    match /meta/setup {
+      allow read: if true;                       // lets the login page know setup is still pending
+      allow create: if signedIn()
+                    && getAfter(profilePath()).data.role == 'admin';
+      allow update, delete: if false;
+    }
+
+    // Running numbers (student id, receipt no.)
+    match /meta/counters {
+      allow read, write: if isFinance();
+    }
+
+    // ---- Users -----------------------------------------------------------
+    match /users/{uid} {
+      // own profile · admin sees everyone · accountant sees student/guardian logins (for the "Portal logins" card)
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin()
+                    || (isAccountant() && resource.data.role in ['student', 'guardian']));
+      // very first admin only — impossible once meta/setup exists
+      allow create: if signedIn() && request.auth.uid == uid
+                    && request.resource.data.role == 'admin'
+                    && !exists(/databases/$(database)/documents/meta/setup);
+      allow create, update, delete: if isAdmin();
+      // accountants may create / switch off student & guardian logins only (never staff accounts)
+      allow create: if isAccountant() && request.resource.data.role in ['student', 'guardian']
+                    && request.resource.data.studentId is string;
+      allow update: if isAccountant() && resource.data.role in ['student', 'guardian']
+                    && request.resource.data.role == resource.data.role
+                    && request.resource.data.studentId == resource.data.studentId;
+    }
+
+    // ---- Students --------------------------------------------------------
+    match /students/{id} {
+      allow read: if isStaff() || (isPortal() && id == myStudent());
+      allow create, update: if isFinance() && request.resource.data.name is string;
+      allow delete: if isAdmin();
+    }
+
+    // ---- Batches (class names / times are not secret, portal users see their routine) ----
+    match /batches/{id} {
+      allow read: if isStaff() || isPortal();
+      allow write: if isAdmin();
+    }
+
+    // ---- Attendance (doc id = batchId_YYYY-MM-DD) --------------------------
+    match /attendance/{docId} {
+      allow read: if isStaff();
+      allow create: if isAdmin() || (isTeacher() && ownsBatch(request.resource.data.batchId));
+      allow update: if isAdmin() || (isTeacher() && ownsBatch(resource.data.batchId)
+                                     && request.resource.data.batchId == resource.data.batchId);
+      allow delete: if isAdmin();
+    }
+
+    // ---- Per-student monthly attendance mirror (doc id = studentId_YYYY-MM) ----
+    // Lets the portal read ONLY its own child's attendance, never the whole class sheet.
+    match /studentAtt/{docId} {
+      allow read: if isStaff() || (isPortal() && docId.split('_')[0] == myStudent());
+      allow create, update: if isAdmin() || isTeacher();
+      allow delete: if isAdmin();
+    }
+
+    // ---- Fees ------------------------------------------------------------
+    match /charges/{id} {
+      allow read: if isFinance() || (isPortal() && resource.data.studentId == myStudent());
+      allow create, update: if isFinance();
+      allow delete: if isAdmin();
+    }
+
+    match /payments/{id} {
+      allow read: if isFinance() || (isPortal() && resource.data.studentId == myStudent());
+      allow create: if isFinance();
+      allow update: if false;                    // receipts are immutable
+      allow delete: if isAdmin();                // "void payment"
+    }
+
+    // ---- Online payment requests (guardian -> staff verifies) ----------------
+    // Document id = "trx_" + TrxID, so one transaction can only ever be submitted once.
+    match /payRequests/{id} {
+      allow read: if isFinance() || (isPortal() && resource.data.studentId == myStudent());
+      allow create: if isGuardian()
+                    && request.resource.data.studentId == myStudent()
+                    && request.resource.data.status == 'pending'
+                    && request.resource.data.createdBy == request.auth.uid
+                    && request.resource.data.amount is number && request.resource.data.amount > 0
+                    && request.resource.data.trxId is string && request.resource.data.trxId.size() >= 6
+                    && id == 'trx_' + request.resource.data.trxId
+                    && request.resource.data.chargeIds is list && request.resource.data.chargeIds.size() > 0;
+      allow update: if isFinance();              // approve / reject
+      allow delete: if isAdmin();
+    }
+
+    // everything else is closed
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
